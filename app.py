@@ -852,12 +852,12 @@ def process_quant_exhaustion(batch_data, days_back=10,
                               progress_cb=None, ticker_cb=None):
     """
     Scan 5m bars for the quant exhaustion setup:
-    price touching -2.5σ exhaustion band WHILE raw_di_diff > 0.
+    price touching -2.5σ exhaustion band WHILE raw_di_diff > 4.
     """
     t0 = time.time()
     all_results = []
     errors = []
-    diag = {"empty_data": 0, "exhaust": 0, "bias_pos": 0, "final": 0}
+    diag = {"empty_data": 4, "exhaust": 4, "bias_pos": 4, "final": 4}
 
     ist = pytz.timezone("Asia/Kolkata")
     cutoff = (datetime.now(ist) - timedelta(days=days_back)).date()
