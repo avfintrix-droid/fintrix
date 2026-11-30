@@ -81,11 +81,6 @@ QUOTES = [
 LEVEL_LABEL = {"15m": "Level 1", "30m": "Level 2", "45m": "Level 3", "60m": "Level 4"}
 LEVEL_ORDER = ["15m", "30m", "45m", "60m"]
 
-# ===== NEW: 5-minute quant timeframe constants =====
-QUANT_TF_LABEL = "5m"
-QUANT_RESAMPLE = "5min"
-# ===================================================
-
 # ─────────────────────────────────────────────────────────
 # PAGE CONFIG
 # ─────────────────────────────────────────────────────────
@@ -635,7 +630,6 @@ def ta_stdev_pop(series, length):
 
 # ─────────────────────────────────────────────────────────
 # CORE DETECTION ENGINE
-# ===== MODIFIED: adds signal_quant_exhaust (5m divergence) =====
 # ─────────────────────────────────────────────────────────
 def detect_signals(df):
     if isinstance(df.columns, pd.MultiIndex):
@@ -682,14 +676,6 @@ def detect_signals(df):
     results["signal_final"] = (
         results["option_bottom_confirmed"] & (results["raw_di_diff"] < -10)
     )
-
-    # ===== NEW: 5m quant exhaustion signal =====
-    # Price at/beyond -2.5σ exhaustion band, bias positive
-    results["signal_quant_exhaust"] = (
-        results["is_deep_exhaust"] & (results["raw_di_diff"] > 0)
-    )
-    # ==========================================
-
     return results
 
 
@@ -846,113 +832,6 @@ def process_batch(batch_data, timeframes, days_back=10,
 
 
 # ─────────────────────────────────────────────────────────
-# ===== NEW: 5m QUANT EXHAUSTION PROCESSOR =====
-# ─────────────────────────────────────────────────────────
-def process_quant_exhaustion(batch_data, days_back=10,
-                              progress_cb=None, ticker_cb=None):
-    """
-    Scan 5m bars for the quant exhaustion setup:
-    price touching -2.5σ exhaustion band WHILE raw_di_diff > 4.
-    """
-    t0 = time.time()
-    all_results = []
-    errors = []
-    diag = {"empty_data": 4, "exhaust": 4, "bias_pos": 4, "final": 4}
-
-    ist = pytz.timezone("Asia/Kolkata")
-    cutoff = (datetime.now(ist) - timedelta(days=days_back)).date()
-
-    now_ist = datetime.now(ist)
-    is_live_market = (now_ist.weekday() < 5) and (
-        (now_ist.hour > 9 or (now_ist.hour == 9 and now_ist.minute >= 15))
-        and (now_ist.hour < 15 or (now_ist.hour == 15 and now_ist.minute <= 30))
-    )
-
-    items = list(batch_data.items())
-    total = max(len(items), 1)
-
-    for i, (ticker, raw) in enumerate(items, 1):
-        try:
-            if raw is None or raw.empty:
-                diag["empty_data"] += 1
-                if ticker_cb: ticker_cb(ticker, 0)
-                if progress_cb: progress_cb(i / total)
-                continue
-
-            if not isinstance(raw.index, pd.DatetimeIndex):
-                raw.index = pd.to_datetime(raw.index)
-
-            if raw.index.tz is None:
-                raw.index = raw.index.tz_localize("UTC").tz_convert("Asia/Kolkata")
-            else:
-                raw.index = raw.index.tz_convert("Asia/Kolkata")
-
-            if isinstance(raw.columns, pd.MultiIndex):
-                raw.columns = raw.columns.get_level_values(0)
-            raw.columns = [str(c).lower() for c in raw.columns]
-
-            if "volume" not in raw.columns:
-                errors.append((ticker, "missing volume column"))
-                if ticker_cb: ticker_cb(ticker, 0)
-                if progress_cb: progress_cb(i / total)
-                continue
-
-            raw = raw[raw["volume"] > 0]
-            if len(raw) < 100:
-                if ticker_cb: ticker_cb(ticker, 0)
-                if progress_cb: progress_cb(i / total)
-                continue
-
-            # Snapshot raw data (data is already 5m from fetch)
-            scan = raw if not (is_live_market and len(raw) > 1) else raw.iloc[:-1]
-
-            scanned = detect_signals(scan)
-
-            diag["exhaust"] += int(scanned["is_deep_exhaust"].sum())
-            diag["bias_pos"] += int((scanned["raw_di_diff"] > 0).sum())
-            diag["final"] += int(scanned["signal_quant_exhaust"].sum())
-
-            sigs = scanned[scanned["signal_quant_exhaust"]].copy()
-            ticker_signals = len(sigs)
-
-            if not sigs.empty:
-                idx_name = sigs.index.name or "datetime"
-                sigs = sigs.reset_index().rename(columns={idx_name: "datetime"})
-                sigs["ticker"] = ticker
-                sigs["timeframe"] = QUANT_TF_LABEL
-                cols_out = ["datetime", "ticker", "timeframe", "close",
-                            "distance_pct", "exhaustion_band", "raw_di_diff"]
-                all_results.append(sigs[cols_out])
-
-            if ticker_cb: ticker_cb(ticker, ticker_signals)
-
-        except Exception as e:
-            errors.append((ticker, str(e)))
-
-        if progress_cb: progress_cb(i / total)
-
-    elapsed = round(time.time() - t0, 1)
-
-    if all_results:
-        df = pd.concat(all_results, ignore_index=True)
-        df = df[df["datetime"].dt.date >= cutoff]
-    else:
-        df = pd.DataFrame(columns=["datetime", "ticker", "timeframe",
-                                    "close", "distance_pct",
-                                    "exhaustion_band", "raw_di_diff"])
-
-    return {
-        "results_df": df,
-        "diag": diag,
-        "errors": errors,
-        "scan_time_s": elapsed,
-        "cutoff": cutoff,
-        "tickers_processed": len(items),
-    }
-# ===============================================
-
-
-# ─────────────────────────────────────────────────────────
 # HELPERS
 # ─────────────────────────────────────────────────────────
 def market_status():
@@ -973,24 +852,9 @@ def to_csv_bytes(df):
     exp.columns = ["Stock Name", "Dev %", "Bias"]
     return exp.to_csv(index=False).encode("utf-8")
 
-# ===== NEW: export helper for 5m quant tab =====
-def to_csv_quant_bytes(df):
-    if df is None or df.empty:
-        return b""
-    exp = df[["ticker", "distance_pct", "exhaustion_band", "raw_di_diff"]].copy()
-    exp.columns = ["Stock Name", "Dev %", "Band %", "Bias"]
-    return exp.to_csv(index=False).encode("utf-8")
-# ==============================================
-
 @st.cache_data(ttl=600, show_spinner=False)
 def cached_batch(tickers_tuple):
     return batch_fetch(list(tickers_tuple), period="60d", interval="15m")
-
-# ===== NEW: 5m cached fetch =====
-@st.cache_data(ttl=600, show_spinner=False)
-def cached_batch_5m(tickers_tuple):
-    return batch_fetch(list(tickers_tuple), period="60d", interval="5m")
-# ================================
 
 
 # ─────────────────────────────────────────────────────────
@@ -1206,6 +1070,7 @@ live, status_label = market_status()
 pill_cls = "status-live" if live else "status-closed"
 dot_cls  = "dot-live" if live else "dot-closed"
 
+# Rotate quote roughly every 30 seconds (changes on rerun / refresh)
 _rotating_quote = QUOTES[int(time.time() // 30) % len(QUOTES)]
 
 st.markdown(f"""
@@ -1283,13 +1148,11 @@ st.markdown('</div>', unsafe_allow_html=True)
 
 if clear_btn:
     st.session_state.scan_out = None
-    st.session_state.q_out = None
     st.rerun()
 
 if refresh_btn:
     st.cache_data.clear()
     st.session_state.scan_out = None
-    st.session_state.q_out = None
     st.success("Cache cleared. Next scan will pull fresh data.")
 
 
@@ -1298,8 +1161,6 @@ if refresh_btn:
 # ─────────────────────────────────────────────────────────
 if "scan_out" not in st.session_state:
     st.session_state.scan_out = None
-if "q_out" not in st.session_state:
-    st.session_state.q_out = None
 
 if run_btn:
     if not selected_tfs:
@@ -1375,11 +1236,9 @@ k2.metric("Signals Detected", len(df),
 k3.metric("Scan Duration", f"{out['scan_time_s']}s")
 k4.metric("Active Levels", levels_str)
 
-# ===== MODIFIED: added 5th tab "QUANT 5M" =====
-tab_sig, tab_chart, tab_diag, tab_quant, tab_err = st.tabs(
-    ["SIGNALS", "CHART", "ANALYTICS", "QUANT 5M", "NOTES"]
+tab_sig, tab_chart, tab_diag, tab_err = st.tabs(
+    ["SIGNALS", "CHART", "ANALYTICS", "NOTES"]
 )
-# ==============================================
 
 
 # ─── TAB 1: SIGNALS ─────────────────────────────────────
@@ -1611,165 +1470,7 @@ with tab_diag:
     )
 
 
-# ─── TAB 4: QUANT EXHAUSTION (5M) ===== NEW TAB =====
-with tab_quant:
-    st.markdown("### 5-Minute Quant Exhaustion Scanner")
-    st.caption(
-        "Scans **5-minute bars** for instruments where price touches the "
-        "**−2.5σ exhaustion band** (distance from baseline ≤ −2.5 × stdev) "
-        "**while directional bias stays positive** (raw DI diff > 0). "
-        "This combination flags exhausted selling pressure with bullish momentum returning."
-    )
-
-    qc1, qc2 = st.columns([1, 2])
-    with qc1:
-        q_days = st.slider("Look-back (days)", 5, 30, 10, 1, key="q_days")
-    with qc2:
-        st.markdown("<div style='height: 28px'></div>", unsafe_allow_html=True)
-        run_q_btn = st.button(
-            "RUN 5M SCAN", type="primary",
-            use_container_width=True, key="run_q_btn",
-        )
-
-    if run_q_btn:
-        if not tickers:
-            st.error("No instruments selected in the control panel above.")
-        else:
-            q_fetch = st.empty()
-            q_fetch.info(f"Fetching 5m data for {len(tickers)} instruments…")
-            batch_5m, err_5m = cached_batch_5m(tuple(tickers))
-
-            if err_5m or not batch_5m:
-                q_fetch.empty()
-                st.error(f"5m fetch failed: {err_5m or 'no data returned'}")
-            else:
-                q_fetch.success(f"{len(batch_5m)}/{len(tickers)} loaded. Scanning 5m…")
-                q_prog = st.progress(0.0, text="Scanning 5m…")
-                q_status = st.empty()
-
-                def _qp(p):
-                    q_prog.progress(min(p, 1.0), text=f"5m scan… {int(p*100)}%")
-
-                def _qt(name, n):
-                    if n > 0:
-                        q_status.success(f"{name} — {n} hit(s)")
-                    else:
-                        q_status.info(f"{name}")
-
-                q_out = process_quant_exhaustion(
-                    batch_5m, days_back=q_days,
-                    progress_cb=_qp, ticker_cb=_qt,
-                )
-                q_prog.empty()
-                q_status.empty()
-                q_fetch.empty()
-                st.session_state.q_out = q_out
-                st.success(
-                    f"5m scan complete — {len(q_out['results_df'])} setup(s) "
-                    f"in {q_out['scan_time_s']}s."
-                )
-
-    q_out = st.session_state.get("q_out")
-
-    if q_out is None:
-        st.info("Click **RUN 5M SCAN** to search for 5-minute quant exhaustion setups.")
-    else:
-        qdf = q_out["results_df"]
-        if qdf.empty:
-            st.info(
-                "No instruments matched the 5m quant exhaustion criteria in the "
-                "selected look-back window."
-            )
-            st.caption(
-                f"Funnel — Deep exhaust hits: {q_out['diag']['exhaust']} · "
-                f"Positive-bias bars: {q_out['diag']['bias_pos']} · "
-                f"Qualified: {q_out['diag']['final']}"
-            )
-        else:
-            qm1, qm2, qm3, qm4 = st.columns(4)
-            qm1.metric("Setups Found", len(qdf))
-            qm2.metric("Instruments", qdf["ticker"].nunique())
-            qm3.metric("Scan Duration", f"{q_out['scan_time_s']}s")
-            qm4.metric("Bars w/ Positive Bias", q_out["diag"]["bias_pos"])
-
-            qf1, qf2, qf3 = st.columns([2, 2, 1])
-            with qf1:
-                q_tk = st.multiselect(
-                    "Filter Instrument",
-                    sorted(qdf["ticker"].unique().tolist()),
-                    default=[], placeholder="All instruments",
-                    key="q_tk_filter",
-                )
-            with qf2:
-                q_bias_min = st.slider(
-                    "Min Bias", 0.0,
-                    float(max(qdf["raw_di_diff"].max(), 0.1)),
-                    0.0, key="q_bias_filter",
-                )
-            with qf3:
-                st.markdown("<div style='height: 28px'></div>", unsafe_allow_html=True)
-                st.download_button(
-                    "Export", data=to_csv_quant_bytes(qdf),
-                    file_name=f"quant5m_{datetime.now():%Y%m%d_%H%M}.csv",
-                    mime="text/csv", use_container_width=True,
-                    key="q_export",
-                )
-
-            qfilt = qdf[qdf["raw_di_diff"] >= q_bias_min]
-            if q_tk:
-                qfilt = qfilt[qfilt["ticker"].isin(q_tk)]
-            qfilt = qfilt.sort_values(["datetime", "ticker"],
-                                      ascending=[False, True])
-
-            if qfilt.empty:
-                st.info("No results match the current filters.")
-            else:
-                qdisp = qfilt.copy().reset_index(drop=True)
-                qdisp.insert(0, "Rank", range(1, len(qdisp) + 1))
-                qdisp["Timestamp"] = qdisp["datetime"].dt.strftime("%d %b %Y · %H:%M")
-                qdisp["Instrument"] = qdisp["ticker"]
-                qdisp["Last Price"] = qdisp["close"].round(2)
-                qdisp["Deviation"] = qdisp["distance_pct"].round(2)
-                qdisp["Band"] = qdisp["exhaustion_band"].round(2)
-                qdisp["Bias"] = qdisp["raw_di_diff"].round(2)
-
-                st.dataframe(
-                    qdisp[["Rank", "Timestamp", "Instrument", "Last Price",
-                           "Deviation", "Band", "Bias"]],
-                    use_container_width=True, hide_index=True,
-                    column_config={
-                        "Rank": st.column_config.NumberColumn("#", width="small"),
-                        "Timestamp": st.column_config.TextColumn("Timestamp", width="medium"),
-                        "Instrument": st.column_config.TextColumn("Instrument", width="small"),
-                        "Last Price": st.column_config.NumberColumn(
-                            "Last", format="%.2f", width="small"),
-                        "Deviation": st.column_config.NumberColumn(
-                            "Dev %", format="%.2f%%", width="small"),
-                        "Band": st.column_config.NumberColumn(
-                            "−2.5σ Band", format="%.2f%%", width="small"),
-                        "Bias": st.column_config.NumberColumn(
-                            "Bias", format="%.2f", width="small"),
-                    },
-                )
-
-                st.caption(
-                    f"Window cutoff: {q_out['cutoff']} · "
-                    f"Instruments processed: {q_out.get('tickers_processed', 0)} · "
-                    f"Deep-exhaust matches: {q_out['diag']['exhaust']} · "
-                    f"Final qualified: {q_out['diag']['final']}"
-                )
-
-                if q_out["errors"]:
-                    with st.expander(f"Processing notes ({len(q_out['errors'])})"):
-                        st.dataframe(
-                            pd.DataFrame(q_out["errors"],
-                                         columns=["Instrument", "Note"]),
-                            use_container_width=True, hide_index=True,
-                        )
-# ======================================================
-
-
-# ─── TAB 5: NOTES ───────────────────────────────────────
+# ─── TAB 4: NOTES ───────────────────────────────────────
 with tab_err:
     if not out["errors"]:
         st.success("No exceptions — all instruments processed cleanly.")
