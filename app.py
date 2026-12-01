@@ -82,6 +82,37 @@ LEVEL_LABEL = {"15m": "Level 1", "30m": "Level 2", "45m": "Level 3", "60m": "Lev
 LEVEL_ORDER = ["15m", "30m", "45m", "60m"]
 
 # ─────────────────────────────────────────────────────────
+# STRONG BUY THRESHOLDS (composite scoring)
+# ─────────────────────────────────────────────────────────
+Z_SCORE_DEEP        = -2.5
+DISTANCE_PCT_FLOOR  = -4.0
+STDEV_LOOKBACK      = 100
+
+TURNING_BARS_MIN    = 3
+TURNING_BARS_MAX    = 4
+
+VOL_RATIO_MIN       = 2.0
+VOL_RATIO_STRONG    = 2.5
+VOL_LOOKBACK        = 20
+
+DI_OVERSOLD_CEIL    = -8.0
+DI_OVERSOLD_FLOOR   = -25.0
+DI_IMPROVE_BARS     = 3
+
+CLOSE_POS_MIN       = 0.40
+
+W_EXHAUSTION        = 0.25
+W_MOMENTUM          = 0.20
+W_VOLUME            = 0.20
+W_DI_TRANSITION     = 0.15
+W_PRICE_ACTION      = 0.20
+
+TIER_STRONG_BUY     = 85.0
+TIER_BUY            = 70.0
+TIER_WATCH          = 55.0
+TIER_WEAK           = 40.0
+
+# ─────────────────────────────────────────────────────────
 # PAGE CONFIG
 # ─────────────────────────────────────────────────────────
 st.set_page_config(
@@ -666,11 +697,10 @@ def to_yahoo_index_symbol(sym: str) -> str:
 
 
 def _build_qt_universe():
-    """Combined Quant Trend universe: every index/macro entry + every stock."""
+    """Combined Quant Trend / Strong Buy universe: indices + every stock."""
     items = []
     seen = set()
 
-    # Indices & macro
     for key, disp in QUANT_TREND_UNIVERSE.items():
         ysym = to_yahoo_index_symbol(key)
         if ysym in seen:
@@ -678,7 +708,6 @@ def _build_qt_universe():
         seen.add(ysym)
         items.append((ysym, disp))
 
-    # Stocks
     for t in ALL_SYMBOLS:
         ysym = f"{t}.NS"
         if ysym in seen:
@@ -766,7 +795,135 @@ def detect_signals(df):
 
 
 # ─────────────────────────────────────────────────────────
-# BATCH FETCH
+# STRONG BUY COMPOSITE SCORER
+# ─────────────────────────────────────────────────────────
+def score_bar(scanned, i, has_volume=True):
+    """Score a single bar for strong-buy candidacy (0–100 composite).
+    Returns dict with per-component scores, gate status, and tier."""
+    if i < 1 or i >= len(scanned):
+        return None
+
+    bar = scanned.iloc[i]
+    prev = scanned.iloc[i - 1]
+
+    if (pd.isna(bar["close"]) or pd.isna(bar["distance_pct"])
+            or pd.isna(bar["raw_di_diff"])):
+        return None
+
+    # ── 1. Exhaustion Depth (25%) ─────────────────────────
+    dp = float(bar["distance_pct"])
+    stdev = bar.get("dist_stdev", np.nan)
+    z = dp / float(stdev) if (pd.notna(stdev) and float(stdev) > 0) else 0.0
+
+    if abs(z) >= 2.5:
+        exhaust_score = 100.0
+    elif abs(z) <= 1.5:
+        exhaust_score = 0.0
+    else:
+        exhaust_score = (abs(z) - 1.5) / 1.0 * 100.0
+    exhaust_score = max(0.0, min(100.0, exhaust_score))
+
+    # ── 2. Momentum Reversal (20%) ────────────────────────
+    turning_bars = 0
+    for k in range(i, 1, -1):
+        cur_dp = scanned.iloc[k]["distance_pct"]
+        prev_dp = scanned.iloc[k - 1]["distance_pct"]
+        if pd.notna(cur_dp) and pd.notna(prev_dp) and cur_dp > prev_dp:
+            turning_bars += 1
+        else:
+            break
+    momentum_score = min(100.0, turning_bars * 25.0)
+
+    # ── 3. Volume Quality (20%) ───────────────────────────
+    if not has_volume:
+        vol_ratio = float("nan")
+        volume_score = 50.0
+    else:
+        vol_ma = bar.get("vol_ma", np.nan)
+        vol_ratio = (float(bar["volume"]) / float(vol_ma)
+                     if (pd.notna(vol_ma) and float(vol_ma) > 0) else 0.0)
+        direction_mult = 1.0 if bar["close"] > bar["open"] else 0.4
+        if vol_ratio <= 1.5:
+            volume_score = 0.0
+        else:
+            volume_score = min(100.0, (vol_ratio - 1.5) * 100.0 * direction_mult)
+
+    # ── 4. DI Transition (15%) ────────────────────────────
+    bias = float(bar["raw_di_diff"])
+    bias_3ago = scanned.iloc[max(0, i - 3)]["raw_di_diff"]
+    bias_3ago = float(bias_3ago) if pd.notna(bias_3ago) else bias
+
+    di_improve = 50.0 if bias > bias_3ago else 0.0
+    di_ceiling = 50.0 if (-25.0 <= bias <= -8.0) else 0.0
+    di_score = di_improve + di_ceiling
+
+    # ── 5. Price Action (20%) ─────────────────────────────
+    candle_score = 100.0 if bar["close"] > bar["open"] else (
+        50.0 if bar["close"] > prev["close"] else 0.0
+    )
+
+    rng = float(bar["high"]) - float(bar["low"])
+    close_pos = (float(bar["close"]) - float(bar["low"])) / rng if rng > 0 else 0.5
+    close_pos_score = 100.0 if close_pos >= 0.6 else (close_pos / 0.6 * 100.0)
+
+    engulf_score = 0.0
+    if (bar["close"] > bar["open"] and prev["close"] < prev["open"]
+            and bar["close"] >= prev["open"] and bar["open"] <= prev["close"]):
+        engulf_score = 100.0
+
+    pa_score = candle_score * 0.4 + close_pos_score * 0.3 + engulf_score * 0.3
+
+    # ── Weighted total ────────────────────────────────────
+    total = (exhaust_score * W_EXHAUSTION +
+             momentum_score * W_MOMENTUM +
+             volume_score * W_VOLUME +
+             di_score * W_DI_TRANSITION +
+             pa_score * W_PRICE_ACTION)
+
+    # ── Hard gates ────────────────────────────────────────
+    g1 = (z <= Z_SCORE_DEEP) or (dp <= DISTANCE_PCT_FLOOR)
+    g2 = turning_bars >= TURNING_BARS_MIN
+    g3 = bar["close"] > bar["open"]
+    g4 = True if not has_volume else (vol_ratio >= VOL_RATIO_MIN)
+    g5 = (bias <= DI_OVERSOLD_CEIL) and (bias > bias_3ago)
+
+    gates_passed = int(sum([bool(g1), bool(g2), bool(g3), bool(g4), bool(g5)]))
+    all_gates = gates_passed == 5
+
+    if total >= TIER_STRONG_BUY and all_gates:
+        tier = "STRONG BUY"
+    elif total >= TIER_BUY and gates_passed >= 4:
+        tier = "BUY"
+    elif total >= TIER_WATCH and gates_passed >= 3:
+        tier = "WATCH"
+    elif total >= TIER_WEAK:
+        tier = "WEAK"
+    else:
+        tier = "REJECT"
+
+    return {
+        "total":          round(total, 1),
+        "tier":           tier,
+        "gates_passed":   gates_passed,
+        "z":              round(z, 2),
+        "turning_bars":   int(turning_bars),
+        "vol_ratio":      round(vol_ratio, 2) if pd.notna(vol_ratio) else None,
+        "volume_available": bool(has_volume),
+        "bias":           round(bias, 2),
+        "bias_3ago":      round(bias_3ago, 2),
+        "close_pos":      round(close_pos, 2),
+        "exhaust_score":  round(exhaust_score, 1),
+        "momentum_score": round(momentum_score, 1),
+        "volume_score":   round(volume_score, 1),
+        "di_score":       round(di_score, 1),
+        "pa_score":       round(pa_score, 1),
+        "g1": bool(g1), "g2": bool(g2), "g3": bool(g3),
+        "g4": bool(g4), "g5": bool(g5),
+    }
+
+
+# ─────────────────────────────────────────────────────────
+# BATCH FETCH (intraday)
 # ─────────────────────────────────────────────────────────
 def batch_fetch(tickers, period="60d", interval="15m"):
     symbols = [f"{t}.NS" if not t.endswith(".NS") else t for t in tickers]
@@ -803,11 +960,10 @@ def batch_fetch(tickers, period="60d", interval="15m"):
 
 
 # ─────────────────────────────────────────────────────────
-# QUANT TREND FETCH (indices + stocks, trend horizon)
+# QUANT TREND / STRONG BUY FETCH (daily bars)
 # ─────────────────────────────────────────────────────────
 @st.cache_data(ttl=1800, show_spinner=False)
 def cached_quant_trend_fetch(symbols_tuple):
-    """Download the trend horizon data for a tuple of already-mapped Yahoo symbols."""
     if not symbols_tuple:
         return None, "No symbols"
     try:
@@ -823,9 +979,43 @@ def cached_quant_trend_fetch(symbols_tuple):
     return raw, None
 
 
+def _extract_symbol_df(raw, ysym, n_items):
+    """Pull one symbol's frame from a yfinance multi/single download."""
+    if isinstance(raw.columns, pd.MultiIndex):
+        available = raw.columns.get_level_values(0).unique()
+        if ysym not in available:
+            return None
+        df = raw[ysym].dropna(how="all")
+    else:
+        if n_items != 1:
+            return None
+        df = raw.dropna(how="all")
+
+    if df is None or df.empty:
+        return None
+
+    df = df.copy()
+    df.columns = [str(c).lower() for c in df.columns]
+
+    has_volume = "volume" in df.columns
+    if has_volume:
+        df["volume"] = df["volume"].fillna(1.0).replace(0, 1.0)
+        if float(df["volume"].max()) <= 1.0:
+            has_volume = False
+    else:
+        df["volume"] = 1.0
+
+    for col in ["open", "high", "low", "close"]:
+        if col not in df.columns:
+            return None
+
+    return df, has_volume
+
+
+# ─────────────────────────────────────────────────────────
+# QUANT TREND SCAN
+# ─────────────────────────────────────────────────────────
 def scan_quant_trend(items, progress_cb=None):
-    """Scan the Quant Trend universe for instruments whose directional bias
-    has fallen below the trend threshold on the latest reading."""
     if not items:
         return None, "No symbols"
 
@@ -839,34 +1029,15 @@ def scan_quant_trend(items, progress_cb=None):
 
     for i, (ysym, disp) in enumerate(items, 1):
         try:
-            if isinstance(raw.columns, pd.MultiIndex):
-                available = raw.columns.get_level_values(0).unique()
-                if ysym not in available:
-                    if progress_cb: progress_cb(i / total)
-                    continue
-                df = raw[ysym].dropna(how="all")
-            else:
-                if len(items) == 1:
-                    df = raw.dropna(how="all")
-                else:
-                    if progress_cb: progress_cb(i / total)
-                    continue
-
-            if df.empty or len(df) < 100:
+            extracted = _extract_symbol_df(raw, ysym, len(items))
+            if extracted is None:
                 if progress_cb: progress_cb(i / total)
                 continue
+            df, _ = extracted
 
-            df = df.copy()
-            df.columns = [str(c).lower() for c in df.columns]
-
-            if "volume" not in df.columns:
-                df["volume"] = 1.0
-            else:
-                df["volume"] = df["volume"].fillna(1.0).replace(0, 1.0)
-
-            for col in ["open", "high", "low", "close"]:
-                if col not in df.columns:
-                    raise ValueError(f"missing column: {col}")
+            if len(df) < 100:
+                if progress_cb: progress_cb(i / total)
+                continue
 
             scanned = detect_signals(df)
             if len(scanned) == 0:
@@ -887,17 +1058,16 @@ def scan_quant_trend(items, progress_cb=None):
 
             last_date = scanned.index[-1]
             date_str = (last_date.strftime("%d %b %Y")
-                        if hasattr(last_date, "strftime")
-                        else str(last_date)[:10])
+                        if hasattr(last_date, "strftime") else str(last_date)[:10])
 
             results.append({
-                "symbol":        ysym,
-                "display":       disp,
-                "close":         float(latest["close"]),
-                "distance_pct":  float(latest["distance_pct"]),
-                "raw_di_diff":   float(bias_val),
-                "crossed_now":   crossed_now,
-                "date_str":      date_str,
+                "symbol":       ysym,
+                "display":      disp,
+                "close":        float(latest["close"]),
+                "distance_pct": float(latest["distance_pct"]),
+                "raw_di_diff":  float(bias_val),
+                "crossed_now":  crossed_now,
+                "date_str":     date_str,
             })
         except Exception:
             pass
@@ -908,7 +1078,72 @@ def scan_quant_trend(items, progress_cb=None):
 
 
 # ─────────────────────────────────────────────────────────
-# PROCESS BATCH
+# STRONG BUY SCAN
+# ─────────────────────────────────────────────────────────
+def scan_strong_buy(items, lookback_bars=5, progress_cb=None):
+    """Scan the combined universe for tiered buy signals on daily bars.
+    Reports the most recent qualifying bar per instrument."""
+    if not items:
+        return None, "No symbols"
+
+    yahoo_syms = tuple(y for y, _ in items)
+    raw, err = cached_quant_trend_fetch(yahoo_syms)
+    if err:
+        return None, err
+
+    results = []
+    total = max(len(items), 1)
+
+    for i, (ysym, disp) in enumerate(items, 1):
+        try:
+            extracted = _extract_symbol_df(raw, ysym, len(items))
+            if extracted is None:
+                if progress_cb: progress_cb(i / total)
+                continue
+            df, has_volume = extracted
+
+            if len(df) < 100:
+                if progress_cb: progress_cb(i / total)
+                continue
+
+            scanned = detect_signals(df)
+            if len(scanned) < 100:
+                if progress_cb: progress_cb(i / total)
+                continue
+
+            for offset in range(0, lookback_bars):
+                idx = len(scanned) - 1 - offset
+                if idx < 1:
+                    break
+                sc = score_bar(scanned, idx, has_volume=has_volume)
+                if sc is None:
+                    continue
+                if sc["tier"] in ("STRONG BUY", "BUY", "WATCH"):
+                    bar = scanned.iloc[idx]
+                    dt = scanned.index[idx]
+                    date_str = (dt.strftime("%d %b %Y")
+                                if hasattr(dt, "strftime") else str(dt)[:10])
+                    results.append({
+                        "symbol":    ysym,
+                        "display":   disp,
+                        "date_str":  date_str,
+                        "close":     float(bar["close"]),
+                        "deviation": float(bar["distance_pct"]),
+                        "bias":      float(bar["raw_di_diff"]),
+                        "bars_ago":  offset,
+                        **sc,
+                    })
+                    break
+        except Exception:
+            pass
+
+        if progress_cb: progress_cb(i / total)
+
+    return results, None
+
+
+# ─────────────────────────────────────────────────────────
+# PROCESS BATCH (intraday)
 # ─────────────────────────────────────────────────────────
 def process_batch(batch_data, timeframes, days_back=10,
                   progress_cb=None, ticker_cb=None):
@@ -1036,7 +1271,6 @@ def market_status():
     return (True, "SESSION LIVE") if in_session else (False, "SESSION CLOSED")
 
 def to_csv_bytes(df):
-    """Export only Stock Name, Dev % and Bias (renamed headers)."""
     if df is None or df.empty:
         return b""
     exp = df[["ticker", "distance_pct", "raw_di_diff"]].copy()
@@ -1049,7 +1283,7 @@ def cached_batch(tickers_tuple):
 
 
 # ─────────────────────────────────────────────────────────
-# ANALYTICS
+# ANALYTICS (chart tab helpers)
 # ─────────────────────────────────────────────────────────
 def compute_signal_context(scanned, row):
     sig_dt = row["datetime"]
@@ -1255,7 +1489,7 @@ if not st.session_state.get("entered"):
 
 
 # ─────────────────────────────────────────────────────────
-# HERO (with rotating quote)
+# HERO
 # ─────────────────────────────────────────────────────────
 live, status_label = market_status()
 pill_cls = "status-live" if live else "status-closed"
@@ -1339,22 +1573,26 @@ st.markdown('</div>', unsafe_allow_html=True)
 if clear_btn:
     st.session_state.scan_out = None
     st.session_state.qt_results = None
+    st.session_state.sb_results = None
     st.rerun()
 
 if refresh_btn:
     st.cache_data.clear()
     st.session_state.scan_out = None
     st.session_state.qt_results = None
+    st.session_state.sb_results = None
     st.success("Cache cleared. Next scan will pull fresh data.")
 
 
 # ─────────────────────────────────────────────────────────
-# RUN SCAN
+# RUN SCAN (intraday)
 # ─────────────────────────────────────────────────────────
 if "scan_out" not in st.session_state:
     st.session_state.scan_out = None
 if "qt_results" not in st.session_state:
     st.session_state.qt_results = None
+if "sb_results" not in st.session_state:
+    st.session_state.sb_results = None
 
 if run_btn:
     if not selected_tfs:
@@ -1430,8 +1668,8 @@ k2.metric("Signals Detected", len(df),
 k3.metric("Scan Duration", f"{out['scan_time_s']}s")
 k4.metric("Active Levels", levels_str)
 
-tab_sig, tab_qt, tab_chart, tab_diag, tab_err = st.tabs(
-    ["SIGNALS", "QUANT TREND", "CHART", "ANALYTICS", "NOTES"]
+tab_sig, tab_qt, tab_strong, tab_chart, tab_diag, tab_err = st.tabs(
+    ["SIGNALS", "QUANT TREND", "STRONG BUY", "CHART", "ANALYTICS", "NOTES"]
 )
 
 
@@ -1544,10 +1782,7 @@ with tab_qt:
         def _qt_prog(p):
             progress_qt.progress(min(p, 1.0), text=f"Scanning… {int(p*100)}%")
 
-        qt_results, qt_err = scan_quant_trend(
-            QT_UNIVERSE_ITEMS,
-            progress_cb=_qt_prog,
-        )
+        qt_results, qt_err = scan_quant_trend(QT_UNIVERSE_ITEMS, progress_cb=_qt_prog)
         progress_qt.empty()
 
         if qt_err:
@@ -1616,7 +1851,193 @@ with tab_qt:
         )
 
 
-# ─── TAB 3: CHART ───────────────────────────────────────
+# ─── TAB 3: STRONG BUY ──────────────────────────────────
+with tab_strong:
+    st.markdown("#### Strong Buy · Composite Signal Detection")
+    st.caption(
+        "Five-component composite scoring across exhaustion, momentum, volume, "
+        "directional bias, and price action. Scans indices / macro / stocks; "
+        "the most recent qualifying bar per instrument is reported. "
+        "During market hours the current bar may still be forming."
+    )
+
+    sb1, sb2 = st.columns([1, 2])
+    with sb1:
+        sb_run = st.button(
+            "RUN STRONG BUY",
+            use_container_width=True,
+            type="primary",
+            key="sb_run_btn",
+        )
+    with sb2:
+        sb_lookback = st.slider(
+            "Look-back (bars)", min_value=1, max_value=15,
+            value=5, step=1, key="sb_lookback",
+        )
+
+    if sb_run:
+        progress_sb = st.progress(0.0, text="Scanning universe…")
+
+        def _sb_prog(p):
+            progress_sb.progress(min(p, 1.0), text=f"Scanning… {int(p*100)}%")
+
+        sb_results, sb_err = scan_strong_buy(
+            QT_UNIVERSE_ITEMS, lookback_bars=sb_lookback, progress_cb=_sb_prog,
+        )
+        progress_sb.empty()
+
+        if sb_err:
+            st.error(f"Strong buy scan failed: {sb_err}")
+        else:
+            st.session_state.sb_results = sb_results
+            st.session_state.sb_scan_ts = datetime.now(pytz.timezone("Asia/Kolkata"))
+
+    sb_results = st.session_state.get("sb_results")
+
+    if sb_results is None:
+        st.info("Click 'RUN STRONG BUY' to scan for tiered buy signals.")
+    elif not sb_results:
+        st.success("No qualifying buy signals in the current window.")
+    else:
+        scan_ts = st.session_state.get("sb_scan_ts")
+        ts_str = scan_ts.strftime("%d %b %Y · %H:%M IST") if scan_ts else "—"
+
+        n_strong = sum(1 for r in sb_results if r["tier"] == "STRONG BUY")
+        n_buy    = sum(1 for r in sb_results if r["tier"] == "BUY")
+        n_watch  = sum(1 for r in sb_results if r["tier"] == "WATCH")
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Strong Buy", n_strong)
+        m2.metric("Buy", n_buy)
+        m3.metric("Watch", n_watch)
+        m4.metric("Last Scan", ts_str)
+
+        sb_df = pd.DataFrame(sb_results)
+        exp = sb_df[["display", "date_str", "close", "deviation", "bias", "total", "tier"]].copy()
+        exp.columns = ["Instrument", "As Of", "Last", "Dev %", "Bias", "Score", "Tier"]
+        st.download_button(
+            "Export Strong Buy",
+            data=exp.to_csv(index=False).encode("utf-8"),
+            file_name=f"strong_buy_{datetime.now():%Y%m%d_%H%M}.csv",
+            mime="text/csv",
+        )
+
+        sb_df = sb_df.sort_values(["total", "bars_ago"], ascending=[False, True]).reset_index(drop=True)
+        sb_df.insert(0, "Rank", range(1, len(sb_df) + 1))
+
+        disp_sb = sb_df[[
+            "Rank", "display", "date_str", "close", "deviation", "bias",
+            "total", "tier", "bars_ago",
+        ]].copy()
+        disp_sb.columns = ["#", "Instrument", "As Of", "Last", "Dev %",
+                           "Bias", "Score", "Tier", "Bars Ago"]
+
+        def _sb_style(row):
+            t = row["Tier"]
+            if t == "STRONG BUY":
+                return ['background-color: rgba(34, 197, 94, 0.15); '
+                        'color: #22C55E; font-weight: 600'] * len(row)
+            if t == "BUY":
+                return ['background-color: rgba(0, 209, 178, 0.10); '
+                        'color: #00D1B2; font-weight: 600'] * len(row)
+            if t == "WATCH":
+                return ['background-color: rgba(245, 158, 11, 0.08); '
+                        'color: #F59E0B'] * len(row)
+            return [''] * len(row)
+
+        styled_sb = disp_sb.style.apply(_sb_style, axis=1)
+
+        st.dataframe(
+            styled_sb,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "#": st.column_config.NumberColumn("#", width="small"),
+                "Instrument": st.column_config.TextColumn("Instrument", width="medium"),
+                "As Of": st.column_config.TextColumn("As Of", width="small"),
+                "Last": st.column_config.NumberColumn("Last", format="%.2f"),
+                "Dev %": st.column_config.NumberColumn("Dev %", format="%.2f%%"),
+                "Bias": st.column_config.NumberColumn("Bias", format="%.2f"),
+                "Score": st.column_config.NumberColumn("Score", format="%.1f", width="small"),
+                "Tier": st.column_config.TextColumn("Tier", width="small"),
+                "Bars Ago": st.column_config.NumberColumn("Bars Ago", width="small"),
+            },
+        )
+
+        # ── Per-signal breakdown ─────────────────────────
+        st.markdown("#### Component Breakdown")
+        labels = sb_df.apply(
+            lambda r: f"{r['display']} · {r['date_str']} · {r['tier']} · {r['total']:.0f}/100",
+            axis=1,
+        ).tolist()
+        pick_sb = st.selectbox("Select a signal for detailed breakdown", labels, key="sb_detail_pick")
+        idx_sb = labels.index(pick_sb)
+        r_sb = sb_df.iloc[idx_sb]
+
+        comp_df = pd.DataFrame([
+            {"Component": "Exhaustion Depth", "Weight": "25%",
+             "Score": r_sb["exhaust_score"], "Detail": f"Z = {r_sb['z']:.2f}"},
+            {"Component": "Momentum Reversal", "Weight": "20%",
+             "Score": r_sb["momentum_score"], "Detail": f"{r_sb['turning_bars']} bars turning"},
+            {"Component": "Volume Quality", "Weight": "20%",
+             "Score": r_sb["volume_score"],
+             "Detail": f"{r_sb['vol_ratio']:.2f}× avg" if r_sb["volume_available"] else "N/A (index)"},
+            {"Component": "DI Transition", "Weight": "15%",
+             "Score": r_sb["di_score"],
+             "Detail": f"Bias {r_sb['bias']:.1f} (3ago {r_sb['bias_3ago']:.1f})"},
+            {"Component": "Price Action", "Weight": "20%",
+             "Score": r_sb["pa_score"], "Detail": f"Close pos {r_sb['close_pos']:.2f}"},
+        ])
+
+        st.dataframe(
+            comp_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Component": st.column_config.TextColumn("Component"),
+                "Weight": st.column_config.TextColumn("Weight", width="small"),
+                "Score": st.column_config.ProgressColumn(
+                    "Score", min_value=0, max_value=100, format="%.1f",
+                ),
+                "Detail": st.column_config.TextColumn("Detail"),
+            },
+        )
+
+        # ── Hard gates ───────────────────────────────────
+        st.markdown("#### Hard Gates")
+        gates_df = pd.DataFrame([
+            {"Gate": "G1 · Deep Exhaustion",
+             "Status": "✓ Pass" if r_sb["g1"] else "✗ Fail"},
+            {"Gate": "G2 · Multi-bar Turn (≥3)",
+             "Status": "✓ Pass" if r_sb["g2"] else "✗ Fail"},
+            {"Gate": "G3 · Bullish Close",
+             "Status": "✓ Pass" if r_sb["g3"] else "✗ Fail"},
+            {"Gate": "G4 · Institutional Volume (≥2×)",
+             "Status": "✓ Pass" if r_sb["g4"] else "✗ Fail"},
+            {"Gate": "G5 · DI Improving",
+             "Status": "✓ Pass" if r_sb["g5"] else "✗ Fail"},
+        ])
+
+        def _gate_style(val):
+            v = str(val)
+            if v.startswith("✓"):
+                return "color: #22C55E; font-weight: 600;"
+            if v.startswith("✗"):
+                return "color: #EF4444; font-weight: 600;"
+            return ""
+
+        styled_gates = gates_df.style.map(_gate_style, subset=["Status"])
+
+        st.dataframe(styled_gates, use_container_width=True, hide_index=True)
+
+        st.caption(
+            f"Total Score: {r_sb['total']:.1f}/100 · "
+            f"Gates Passed: {r_sb['gates_passed']}/5 · "
+            f"Tier: {r_sb['tier']}"
+        )
+
+
+# ─── TAB 4: CHART ───────────────────────────────────────
 with tab_chart:
     if df.empty:
         st.info("No signals available — run a scan with at least one qualified hit.")
@@ -1759,7 +2180,7 @@ with tab_chart:
                     )
 
 
-# ─── TAB 4: ANALYTICS ───────────────────────────────────
+# ─── TAB 5: ANALYTICS ───────────────────────────────────
 with tab_diag:
     st.markdown("### Detection Funnel")
     d1, d2, d3, d4 = st.columns(4)
@@ -1773,7 +2194,7 @@ with tab_diag:
     )
 
 
-# ─── TAB 5: NOTES ───────────────────────────────────────
+# ─── TAB 6: NOTES ───────────────────────────────────────
 with tab_err:
     if not out["errors"]:
         st.success("No exceptions — all instruments processed cleanly.")
